@@ -1142,6 +1142,78 @@ class MuseEngine:
             time.sleep(0.1)
         return False
 
+    @staticmethod
+    def _composer_selector() -> str:
+        """Return the stable selectors used by the current and legacy Muse composers."""
+        return ('textarea[data-hatch-composer-prehydration-input="true"],'
+                'textarea[aria-label="消息"],textarea[placeholder="消息"],textarea')
+
+    def _composer_snapshot(self) -> dict:
+        """Collect a redacted page snapshot for diagnosing transient composer loss."""
+        if not self.page:
+            return {"url": "", "ready_state": "no-page", "textarea_count": 0, "body": ""}
+        try:
+            raw = self.page.js("""(function(){
+                var ts = Array.from(document.querySelectorAll('textarea')).map(function(t){
+                    var r=t.getBoundingClientRect();
+                    return {visible: !!(r.width && r.height) && getComputedStyle(t).visibility !== 'hidden',
+                            disabled: !!t.disabled, aria:t.getAttribute('aria-label')||'',
+                            placeholder:t.getAttribute('placeholder')||''};
+                });
+                return JSON.stringify({url:location.href, readyState:document.readyState,
+                    textareaCount:ts.length, textareas:ts,
+                    body:(document.body && document.body.innerText || '').slice(0,500)});
+            })()""")
+            return json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except Exception as exc:  # noqa: BLE001
+            return {"url": "", "ready_state": f"snapshot-error:{type(exc).__name__}",
+                    "textarea_count": 0, "body": ""}
+
+    def _wait_for_composer(self, timeout: float = 12.0) -> bool:
+        """Wait for a visible, enabled Muse composer after a navigation or reconnect."""
+        if not self.page:
+            return False
+        deadline = time.monotonic() + max(0.1, timeout)
+        selector = self._composer_selector()
+        while time.monotonic() < deadline:
+            try:
+                state = self.page.js("""(function(sel){
+                    var t = Array.from(document.querySelectorAll(sel)).find(function(x){
+                        var r=x.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && getComputedStyle(x).visibility !== 'hidden';
+                    });
+                    return t ? (t.disabled ? 'disabled' : 'ready') : 'missing';
+                })(%s)""" % json.dumps(selector))
+                if state == "ready":
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.15)
+        return False
+
+    def _recover_composer(self) -> bool:
+        """Recover a composer that disappeared after ensure_page succeeded.
+
+        Muse can replace the document while its workspace/WebSocket is reconnecting. A
+        single fresh navigation is safe here because generation always starts a new
+        thread, and it preserves the isolated browser context and injected cookies.
+        """
+        if not self.page:
+            return False
+        before = self._composer_snapshot()
+        log.warning("Muse composer disappeared before send: %s", before)
+        try:
+            self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Muse composer recovery navigation failed: %s", exc)
+            return False
+        if self._wait_ws_ready(self.page, timeout=20.0) and self._wait_for_composer(8.0):
+            log.info("Muse composer recovered after navigation")
+            return True
+        after = self._composer_snapshot()
+        log.warning("Muse composer recovery did not become ready: %s", after)
+        return False
+
     def reset_thread(self, for_chat: bool = False):
         """关闭残留弹窗并确保处于干净会话且 WebSocket 已就绪。
         对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。"""
@@ -1570,25 +1642,45 @@ class MuseEngine:
     )
 
     def _send(self, prompt: str):
+        # ensure_page may have observed a ready composer, then Muse may replace the
+        # document while reconnecting its workspace. Wait once and perform one fresh
+        # navigation before reporting the generic "missing input" error.
+        if not self._wait_for_composer(timeout=3.0):
+            self._recover_composer()
+
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
         try:
-            self.page.js("""(function(){
-                var ta = document.querySelector('textarea');
+            self.page.js("""(function(sel){
+                var ta = Array.from(document.querySelectorAll(sel)).find(function(x){
+                    var r=x.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && getComputedStyle(x).visibility !== 'hidden';
+                });
                 if (ta) {
                     ta.scrollIntoView({block: 'center', inline: 'nearest'});
                     ta.focus();
                 }
-            })()""")
+            })(%s)""" % json.dumps(self._composer_selector()))
         except Exception:
             pass
         time.sleep(0.1)
 
         rect = self.page.js(
-            "(function(){var t=document.querySelector('textarea');if(!t)return null;"
+            "(function(sel){var t=Array.from(document.querySelectorAll(sel)).find(function(x){"
+            "var r=x.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(x).visibility!=='hidden';"
+            "});if(!t)return null;"
             "var r=t.getBoundingClientRect();"
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
-            "y:Math.round(r.top+r.height/2)});})()")
+            "y:Math.round(r.top+r.height/2)});})(%s)" % json.dumps(self._composer_selector()))
         if not rect:
+            self._recover_composer()
+            rect = self.page.js(
+                "(function(sel){var t=Array.from(document.querySelectorAll(sel)).find(function(x){"
+                "var r=x.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(x).visibility!=='hidden';"
+                "});if(!t)return null;var r=t.getBoundingClientRect();"
+                "return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});})(%s)"
+                % json.dumps(self._composer_selector()))
+        if not rect:
+            log.error("Muse composer unavailable at send: %s", self._composer_snapshot())
             raise MuseGenerationError("找不到聊天输入框；请检查页面加载、服务器网络和账号代理，未确认会话失效")
         c = json.loads(rect)
         for t in ("mousePressed", "mouseReleased"):
